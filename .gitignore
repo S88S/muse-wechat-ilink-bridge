@@ -1,0 +1,7 @@
+state/
+inbox/
+outbox/
+__pycache__/
+*.pyc
+*.bak.*
+venv/
