@@ -1,0 +1,20 @@
+name: bridge tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      # 不装任何依赖：测试必须在纯标准库环境通过，这正是要验证的。
+      - name: Run tests
+        run: python3 tests/run_all.py

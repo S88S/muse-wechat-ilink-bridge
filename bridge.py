@@ -7,6 +7,8 @@
   serve        常驻：getupdates 收消息写入 inbox/，outbox/pending/ 的回复经 sendmessage 发出
   backup       留一份带时间戳的版本备份（bridge.py.bak.YYYYMMDD_HHMM），只保留最近 5 份
   send --text  用缓存的 context_token 发一条消息
+  resend <文件> 清掉待发文件的 uncertain 标记，下一轮从已确认段数续发
+  send-image   发一张图片（先收到过用户微信消息才能取 context_token）
   status       查看登录与运行状态（含健康自检：轮询/发送最近一次成功与失败、死信数）
 
 凭证只存 state/session.json（0600），不进代码、不打日志。
@@ -61,6 +63,18 @@ CONTEXT_STALE = -2           # sendmessage 回 -2 = context_token 过期，已�
 TOKEN_STALE_MAX_HITS = 5       # -14 连续 5 次仍不好，才认定 token 真过期
 TOKEN_STALE_WAIT_SECS = 60     # 每次 -14 后先等 60 秒再重试
 _SEND_STALE_UNTIL = 0.0        # 发送侧遇 -14 后，60 秒内不再尝试发送（等轮询侧判定）
+
+
+def ensure_dirs():
+    """建好运行目录：全新目录首次 login/serve 不因缺目录而 FileNotFoundError。
+    state/ 0700，其余默认权限。只在 main() 里调，不要在 import 时建目录。"""
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(STATE, 0o700)
+    except Exception:
+        pass
+    for d in (INBOX, OUT_PENDING, OUT_SENT, OUT_DEAD):
+        os.makedirs(d, exist_ok=True)
 
 
 def log(msg):
@@ -212,7 +226,10 @@ def prune_backups(keep=BACKUP_KEEP):
     """只保留最近 keep 份备份，删掉更旧的；返回删掉的名单。
 
     只动 BACKUP_TS_RE 命名的文件，其他文件（包括旧式 bridge.py.bak.20261207）一律不动。
+    keep < 1 直接抛错：--keep 0 会删光备份是事故，不是功能。
     """
+    if keep < 1:
+        raise ValueError("keep 必须 >= 1")
     backups = list_backups()
     doomed = backups[:-keep] if keep > 0 else backups
     removed = []
@@ -229,7 +246,13 @@ def cmd_backup(args):
     """部署前留一份带时间戳的版本备份，并只保留最近 keep 份。
 
     同一分钟内重复备份时加秒后缀，避免覆盖上一份。
+    keep < 1 直接拒绝（不备份、不清理），退出码 2。
     """
+    keep = getattr(args, "keep", BACKUP_KEEP)
+    if keep < 1:
+        print(json.dumps({"ok": False, "error": "invalid_keep", "keep": keep},
+                         ensure_ascii=False))
+        return 2
     ts = time.strftime("%Y%m%d_%H%M", time.gmtime())
     name = BACKUP_PREFIX + ts
     if os.path.exists(os.path.join(ROOT, name)):
@@ -237,7 +260,7 @@ def cmd_backup(args):
     dest = os.path.join(ROOT, name)
     shutil.copyfile(os.path.join(ROOT, "bridge.py"), dest)
     os.chmod(dest, 0o644)
-    removed = prune_backups(getattr(args, "keep", BACKUP_KEEP))
+    removed = prune_backups(keep)
     print(json.dumps({"ok": True, "backup": name, "kept": list_backups(),
                       "removed": removed}, ensure_ascii=False))
     return 0
@@ -263,7 +286,12 @@ def cmd_login(_args):
     atomic_write_json(PENDING_LOGIN_FILE,
                       {"qrcode": payload["qrcode"], "created_at": int(time.time())})
     img = payload.get("qrcode_img_content") or ""
-    import qrcode  # venv: qrcode + pillow
+    try:
+        import qrcode  # venv: qrcode + pillow（见 requirements.txt，一次性）
+    except ImportError:
+        print(json.dumps({"ok": False, "error": "missing_dependency",
+                          "hint": "pip install -r requirements.txt"}, ensure_ascii=False))
+        return 2
     qr = qrcode.QRCode(border=2, box_size=10)
     qr.add_data(img)
     qr.make(fit=True)
@@ -324,31 +352,53 @@ def cmd_wait_login(args):
 
 # ---------------------------------------------------------------- send
 
-def send_message(session, to_user_id, context_token, text):
-    """按官方口径发一条文本；长文本分段。返回 (http_status, payload)。"""
+def send_message(session, to_user_id, context_token, text, start_chunk=0):
+    """按官方口径发一条文本；长文本分段。返回 (http_status, payload, chunks_confirmed)。
+    chunks_confirmed 是本次调用从 start_chunk 起确认已送达的段数。
+    传输层异常时抛 SendChunkError，携带已确认段数与失败段下标。"""
     base = (session.get("baseurl") or DEFAULT_BASE).rstrip("/")
+    indices = list(range(0, max(len(text), 1), 2000))
+    total = len(indices)
+    confirmed = 0
     result = (0, {})
-    for i in range(0, max(len(text), 1), 2000):
+    for pos in range(start_chunk, total):
+        i = indices[pos]
         chunk = text[i:i + 2000] or text
-        body = {
-            "msg": {
-                "from_user_id": "",
-                "to_user_id": to_user_id,
-                "client_id": uuid.uuid4().hex,
-                "message_type": 2,
-                "message_state": 2,
-                "context_token": context_token,
-                "item_list": [{"type": 1, "text_item": {"text": chunk}}],
-            },
-            "base_info": base_info(),
-        }
-        result = http_json("POST", base + "/ilink/bot/sendmessage",
-                           authed_headers(session["bot_token"]),
-                           body=body, timeout=20)
-        # 注意：服务端可能回 HTTP 200 但正文 errcode 非 0（如 -14），不能只看 HTTP 状态。
-        if result[0] != 200 or errcode_of(result[1]) != 0:
-            break
-    return result
+        try:
+            body = {
+                "msg": {
+                    "from_user_id": "",
+                    "to_user_id": to_user_id,
+                    "client_id": uuid.uuid4().hex,
+                    "message_type": 2,
+                    "message_state": 2,
+                    "context_token": context_token,
+                    "item_list": [{"type": 1, "text_item": {"text": chunk}}],
+                },
+                "base_info": base_info(),
+            }
+            result = http_json("POST", base + "/ilink/bot/sendmessage",
+                               authed_headers(session["bot_token"]),
+                               body=body, timeout=20)
+            if result[0] != 200 or errcode_of(result[1]) != 0:
+                break
+            confirmed += 1
+        except Exception:
+            raise SendChunkError(confirmed, total, pos)
+    return result[0], result[1], confirmed
+
+
+class SendChunkError(Exception):
+    """send_message 传输层异常：携带已确认段数与失败段下标。
+
+    失败段是否被服务端接收未知；调用方记录此前已确认的段数，
+    将整条消息标 uncertain 并等待人工 resend，避免自动重发造成重复。"""
+
+    def __init__(self, confirmed, total_chunks, chunk_index):
+        super().__init__(f"chunk {chunk_index}/{total_chunks} 传输异常")
+        self.confirmed = confirmed
+        self.total_chunks = total_chunks
+        self.chunk_index = chunk_index
 
 
 def aes_ecb_encrypt(key, data):
@@ -474,8 +524,8 @@ def cmd_send(args):
         print("还没有收到过你的微信消息：先在微信里给这个 bot 发一句话，我才能用它的 context_token 回你。")
         return 2
     ctx = read_json(LAST_CONTEXT_FILE)
-    status, payload = send_message(session, ctx["from_user_id"],
-                                   ctx["context_token"], args.text)
+    status, payload, _confirmed = send_message(session, ctx["from_user_id"],
+                                               ctx["context_token"], args.text)
     ok = status == 200 and errcode_of(payload) == 0
     audit_send({"event": "send_manual", "chars": len(args.text),
                 "http": status, "errcode": errcode_of(payload),
@@ -494,9 +544,88 @@ def mark_needs_relogin(reason):
     log(f"bot_token 已失效（{reason}），已写 NEEDS_RELOGIN 标记，需要重新扫码登录")
 
 
+def _progress_path(path):
+    return path + ".progress.json"
+
+
+def _uncertain_path(path):
+    return path + ".uncertain"
+
+
+def _read_progress(path, obj, total_chunks, allow_complete=False):
+    """读取并校验已确认段数；异常进度不能安全续发或归档。"""
+    if obj is not None:
+        if not isinstance(obj, dict):
+            raise ValueError("消息 JSON 顶层必须是对象")
+        value = obj.get("sent_chunks", 0)
+    else:
+        ppath = _progress_path(path)
+        if not os.path.exists(ppath):
+            return 0
+        try:
+            progress = read_json(ppath)
+        except Exception as e:
+            raise ValueError("进度 sidecar 无法解析") from e
+        if not isinstance(progress, dict) or "sent_chunks" not in progress:
+            raise ValueError("进度 sidecar 缺少 sent_chunks")
+        value = progress["sent_chunks"]
+    if type(value) is not int:
+        raise ValueError("sent_chunks 必须是整数")
+    max_value = total_chunks if allow_complete else total_chunks - 1
+    if value < 0 or value > max_value:
+        raise ValueError("sent_chunks 超出待发消息的有效范围")
+    return value
+
+
+def _write_progress(path, obj, sent_chunks):
+    """持久化已确认段数；返回是否写入成功。"""
+    try:
+        if obj is not None:
+            obj["sent_chunks"] = sent_chunks
+            atomic_write_json(path, obj)
+        else:
+            atomic_write_json(_progress_path(path), {"sent_chunks": sent_chunks})
+    except Exception as e:
+        log(f"写发送进度失败 {os.path.basename(path)}：{e}")
+        return False
+    return True
+
+
+def _write_uncertain(path, reason, sent_chunks=None, total_chunks=None,
+                     failed_chunk=None, progress_saved=None):
+    """写入暂停标记，并保留恢复所需的已确认段数。"""
+    marker = {"at": int(time.time()), "reason": reason}
+    if sent_chunks is not None:
+        marker["sent_chunks"] = sent_chunks
+    if total_chunks is not None:
+        marker["total_chunks"] = total_chunks
+    if failed_chunk is not None:
+        marker["failed_chunk"] = failed_chunk
+    if progress_saved is not None:
+        marker["progress_saved"] = progress_saved
+    try:
+        atomic_write_json(_uncertain_path(path), marker)
+        return True
+    except Exception as e:
+        log(f"写 uncertain 标记失败 {os.path.basename(path)}：{e}；请先停止 serve 并检查待发消息")
+        return False
+
+
+def _clear_progress(path):
+    """发送成功/进死信后清 .txt 的 sidecar（.json 的 sent_chunks 字段随文件走，不用清）。"""
+    ppath = _progress_path(path)
+    if os.path.exists(ppath):
+        try:
+            os.remove(ppath)
+        except Exception:
+            pass
+
+
 def flush_outbox(session, serve_state=None):
     """发 outbox/pending 里的待发消息。返回 True 继续服务（发送侧 -14 不再直接退出，
-    是否真过期由轮询侧的连续 -14 判定；服务端拒绝的进死信，不再盲重试）。"""
+    是否真过期由轮询侧的连续 -14 判定；服务端拒绝的进死信，不再盲重试）。
+    长消息分段续发：已确认的段记进度。任何分段传输异常的接收状态都未知，
+    标 uncertain 并等待人工 resend，避免自动重发造成重复。"""
     global _SEND_STALE_UNTIL
     if time.time() < _SEND_STALE_UNTIL:
         return True
@@ -507,6 +636,12 @@ def flush_outbox(session, serve_state=None):
         path = os.path.join(OUT_PENDING, name)
         if not os.path.isfile(path):
             continue
+        if name.endswith(".progress.json") or name.endswith(".uncertain"):
+            continue  # 进度 sidecar / uncertain 标记不是待发消息
+        if os.path.exists(_uncertain_path(path)):
+            # 上次最后一段超时，到没到未知：停下来等人工确认，不再自动重试。
+            continue
+        obj = None
         try:
             if name.endswith(".json"):
                 obj = read_json(path)
@@ -520,25 +655,62 @@ def flush_outbox(session, serve_state=None):
         except Exception as e:
             log(f"outbox 读取失败 {name}：{e}")
             continue
+        total_chunks = len(list(range(0, max(len(text), 1), 2000)))
+        try:
+            sent_chunks = _read_progress(path, obj, total_chunks)
+        except ValueError as e:
+            audit_send({"event": "send_progress_invalid", "name": name,
+                        "result": "uncertain", "error": str(e)})
+            if not _write_uncertain(path, "invalid_progress", total_chunks=total_chunks):
+                return False
+            log(f"outbox 进度无效 {name}：{e}；消息保留 pending 并暂停，修正进度后再 resend")
+            continue
         reason = body_reject_reason(text)
         if reason:
             dest = dead_letter(path, name, reason)
+            _clear_progress(path)
             audit_send({"event": "send_rejected", "name": name, "reason": reason,
                         "dead": os.path.basename(dest)})
             log(f"outbox 正文校验未过 {name}（{reason}），已进死信，不发送")
             continue
         try:
-            status, payload = send_message(session, to_user, token, text)
+            status, payload, confirmed = send_message(session, to_user, token, text,
+                                                      start_chunk=sent_chunks)
+        except SendChunkError as e:
+            done = sent_chunks + e.confirmed
+            progress_saved = _write_progress(path, obj, done)
+            audit_send({"event": "send_uncertain", "name": name, "chars": len(text),
+                        "sent_chunks": done, "total_chunks": e.total_chunks,
+                        "failed_chunk": e.chunk_index + 1,
+                        "progress_saved": progress_saved, "result": "uncertain"})
+            if not _write_uncertain(path, "send_chunk_timeout", sent_chunks=done,
+                                    total_chunks=e.total_chunks,
+                                    failed_chunk=e.chunk_index + 1,
+                                    progress_saved=progress_saved):
+                return False
+            log(f"outbox 第 {e.chunk_index + 1}/{e.total_chunks} 段传输异常 {name}："
+                f"已确认 {done} 段，失败段可能已被服务端接收；标 uncertain，"
+                f"等待人工 resend，不自动重试")
+            continue
         except Exception as e:
-            # 传输层异常：服务端是否收到未知，留 pending 下轮重试，并记审计。
-            audit_send({"event": "send_error", "name": name, "chars": len(text),
-                        "error": type(e).__name__, "result": "left-pending"})
-            log(f"outbox 发送异常 {name}：{type(e).__name__}，留 pending 下轮重试")
+            # 未预期的发送异常也按不确定处理，避免重复；进度无法确认时不自动重试。
+            progress_saved = _write_progress(path, obj, sent_chunks)
+            audit_send({"event": "send_uncertain", "name": name, "chars": len(text),
+                        "sent_chunks": sent_chunks, "total_chunks": total_chunks,
+                        "error": type(e).__name__, "progress_saved": progress_saved,
+                        "result": "uncertain"})
+            if not _write_uncertain(path, "send_exception", sent_chunks=sent_chunks,
+                                    total_chunks=total_chunks,
+                                    progress_saved=progress_saved):
+                return False
+            log(f"outbox 发送异常 {name}：{type(e).__name__}，服务端接收状态未知；"
+                f"已标 uncertain，等待人工检查，不自动重试")
             continue
         # 成功 = HTTP 200 且正文 errcode 为 0；200 但 errcode 非 0（如 -14）不算成功。
         code = errcode_of(payload)
         if status == 200 and code == 0:
             os.replace(path, os.path.join(OUT_SENT, name))
+            _clear_progress(path)
             if serve_state is not None:
                 serve_state["last_send_ok_at"] = int(time.time())
                 serve_state["last_send_error"] = None
@@ -546,18 +718,36 @@ def flush_outbox(session, serve_state=None):
                         "http": status, "result": "ok"})
             log(f"outbox 已发送：{name}（{len(text)} 字）")
         elif code == SESSION_EXPIRED or code == CONTEXT_STALE:
+            done = sent_chunks + confirmed
+            progress_saved = _write_progress(path, obj, done)
+            progress_uncertain = not progress_saved and done > 0
+            if progress_uncertain:
+                audit_send({"event": "send_uncertain", "name": name, "chars": len(text),
+                            "sent_chunks": done, "total_chunks": total_chunks,
+                            "failed_chunk": done + 1, "errcode": code,
+                            "progress_saved": False, "result": "uncertain"})
+                if not _write_uncertain(path, "stale_progress_write_failed",
+                                        sent_chunks=done, total_chunks=total_chunks,
+                                        failed_chunk=done + 1, progress_saved=False):
+                    return False
             _SEND_STALE_UNTIL = time.time() + TOKEN_STALE_WAIT_SECS
             if serve_state is not None:
                 serve_state["last_send_error"] = f"token_stale({code})"
                 serve_state["last_send_error_at"] = int(time.time())
             audit_send({"event": "send_stale", "name": name, "chars": len(text),
-                        "http": status, "errcode": code,
-                        "result": "left-pending"})
-            log(f"outbox 发送遇 errcode={code}（{name}）：疑似 token 暂时失效，消息留 pending，"
-                f"{TOKEN_STALE_WAIT_SECS}s 内不再尝试发送，是否真过期由轮询侧判定")
+                        "http": status, "errcode": code, "sent_chunks": done,
+                        "total_chunks": total_chunks, "progress_saved": progress_saved,
+                        "result": "uncertain" if progress_uncertain else "left-pending"})
+            if progress_uncertain:
+                log(f"outbox 发送遇 errcode={code}（{name}）：已确认 {done} 段但进度写入失败，"
+                    f"已标 uncertain，需人工核对后 resend；轮询侧稍后再判定 token 状态")
+            else:
+                log(f"outbox 发送遇 errcode={code}（{name}）：疑似 token 暂时失效，消息留 pending，"
+                    f"{TOKEN_STALE_WAIT_SECS}s 内不再尝试发送，是否真过期由轮询侧判定")
             return True
         else:
             dest = dead_letter(path, name, f"http={status} errcode={errcode_of(payload)}")
+            _clear_progress(path)
             if serve_state is not None:
                 serve_state["last_send_error"] = f"http={status} errcode={errcode_of(payload)}"
                 serve_state["last_send_error_at"] = int(time.time())
@@ -567,6 +757,64 @@ def flush_outbox(session, serve_state=None):
             log(f"outbox 发送被拒 {name}：http={status} errcode={errcode_of(payload)}，"
                 f"已进死信 {os.path.basename(dest)}，不再重发")
     return True
+
+
+def cmd_resend(args):
+    """清掉指定待发文件的 uncertain 标记，保留已确认进度，下一轮正常续发。
+    只接受 outbox/pending 里的裸文件名，不接受路径，防止写到外面。"""
+    name = args.file
+    if not name or os.path.basename(name) != name or name in (".", ".."):
+        print(json.dumps({"ok": False, "error": "invalid_name", "file": name},
+                         ensure_ascii=False))
+        return 2
+    path = os.path.join(OUT_PENDING, name)
+    if not os.path.isfile(path):
+        print(json.dumps({"ok": False, "error": "not_found", "file": name},
+                         ensure_ascii=False))
+        return 2
+    marker = _uncertain_path(path)
+    cleared = os.path.exists(marker)
+    progress_adjusted = False
+    if cleared:
+        try:
+            if name.endswith(".json"):
+                obj = read_json(path)
+                if not isinstance(obj, dict):
+                    raise ValueError("消息 JSON 顶层必须是对象")
+                text = obj.get("text", "")
+            else:
+                obj = None
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+            if not isinstance(text, str):
+                raise ValueError("待发正文必须是字符串")
+            total_chunks = len(list(range(0, max(len(text), 1), 2000)))
+            sent_chunks = _read_progress(path, obj, total_chunks, allow_complete=True)
+            try:
+                marker_data = read_json(marker)
+            except Exception:
+                marker_data = None  # 兼容旧版只写时间戳的标记
+            if isinstance(marker_data, dict) and marker_data.get("total_chunks") == total_chunks:
+                marker_chunks = marker_data.get("sent_chunks")
+                if marker_chunks is not None:
+                    if type(marker_chunks) is not int or not 0 <= marker_chunks <= total_chunks:
+                        raise ValueError("uncertain 标记中的已确认进度无效")
+                    sent_chunks = max(sent_chunks, marker_chunks)
+            if sent_chunks == total_chunks:
+                sent_chunks = total_chunks - 1
+                progress_adjusted = True
+            if sent_chunks != _read_progress(path, obj, total_chunks, allow_complete=True):
+                if not _write_progress(path, obj, sent_chunks):
+                    raise ValueError("无法保存重发进度；uncertain 标记仍保留")
+                progress_adjusted = True
+        except (OSError, ValueError, TypeError) as e:
+            print(json.dumps({"ok": False, "error": "invalid_progress",
+                              "file": name, "detail": str(e)}, ensure_ascii=False))
+            return 2
+        os.remove(marker)
+    print(json.dumps({"ok": True, "resend": name, "uncertain_cleared": cleared,
+                      "progress_adjusted": progress_adjusted}, ensure_ascii=False))
+    return 0
 
 
 def handle_message(session, msg):
@@ -598,8 +846,12 @@ def handle_message(session, msg):
     record["text"] = text
     record["create_time_ms"] = msg.get("create_time_ms")
     record["received_at"] = int(time.time())
-    fname = f"{msg.get('message_id') or int(time.time() * 1000)}.json"
-    atomic_write_json(os.path.join(INBOX, fname), record)
+    fname = f"{uuid.uuid4().hex}.json"  # 内部生成文件名，不用上游 message_id 当路径
+    dest = os.path.join(INBOX, fname)
+    if not os.path.abspath(dest).startswith(os.path.abspath(INBOX) + os.sep):
+        log(f"inbox 文件名越界，丢弃该条：{fname}")
+        return
+    atomic_write_json(dest, record)
     log(f"inbox 新消息：{fname}（{len(text)} 字）")
 
 
@@ -737,7 +989,12 @@ def _fmt_ts(ts):
 def cmd_status(_args):
     session = load_session()
     def count(d):
-        return len([n for n in os.listdir(d) if os.path.isfile(os.path.join(d, n))]) if os.path.isdir(d) else 0
+        if not os.path.isdir(d):
+            return 0
+        return len([n for n in os.listdir(d)
+                    if os.path.isfile(os.path.join(d, n))
+                    and not n.endswith(".progress.json")
+                    and not n.endswith(".uncertain")])
     pid_alive = False
     if os.path.exists(PID_FILE):
         try:
@@ -788,6 +1045,13 @@ def cmd_status(_args):
     return 0
 
 
+def _keep_type(value):
+    iv = int(value)
+    if iv < 1:
+        raise argparse.ArgumentTypeError("--keep 必须 >= 1")
+    return iv
+
+
 def main():
     parser = argparse.ArgumentParser(description="微信 iLink 桥接")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -796,19 +1060,23 @@ def main():
     wl.add_argument("--timeout", type=int, default=300)
     sub.add_parser("serve")
     bk = sub.add_parser("backup")
-    bk.add_argument("--keep", type=int, default=BACKUP_KEEP)
+    bk.add_argument("--keep", type=_keep_type, default=BACKUP_KEEP)
     sd = sub.add_parser("send")
     sd.add_argument("--text", required=True)
+    rs = sub.add_parser("resend")
+    rs.add_argument("file", help="outbox/pending 里的待发文件名（裸文件名）")
     si = sub.add_parser("send-image")
     si.add_argument("--file", required=True)
     sub.add_parser("status")
     args = parser.parse_args()
+    ensure_dirs()
     return {
         "login": cmd_login,
         "wait-login": cmd_wait_login,
         "serve": cmd_serve,
         "backup": cmd_backup,
         "send": cmd_send,
+        "resend": cmd_resend,
         "send-image": cmd_send_image,
         "status": cmd_status,
     }[args.cmd](args)

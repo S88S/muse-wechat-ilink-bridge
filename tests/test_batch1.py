@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Batch-1 behavior tests (recreated 2026-12-07).
-This copy lives in the project's tests/ directory.
+"""Batch-1 behaviour tests (recreated 2026-12-07; the /tmp originals were lost
+when /tmp was cleared — this copy lives in ~/workspace/wechat-bridge/tests/).
 
 Fake session + stubbed send_message; no network. Covers: body validation,
 stale retry table, send ok / reject-to-dead / -14 stays pending / -2 stays
@@ -24,16 +24,16 @@ calls = {"n": 0}
 mode = {"send": "ok"}  # ok | reject | stale | context_stale | error
 
 
-def fake_send(session, to_user, token, text):
+def fake_send(session, to_user, token, text, start_chunk=0):
     calls["n"] += 1
     if mode["send"] == "ok":
-        return 200, {"errcode": 0}
+        return 200, {"errcode": 0}, 1
     if mode["send"] == "reject":
-        return 500, {"errcode": -1}
+        return 500, {"errcode": -1}, 0
     if mode["send"] == "stale":
-        return 200, {"errcode": -14}
+        return 200, {"errcode": -14}, 0
     if mode["send"] == "context_stale":
-        return 200, {"errcode": -2}
+        return 200, {"errcode": -2}, 0
     raise ConnectionError("simulated network down")
 
 
@@ -114,17 +114,35 @@ t.check("-2：审计记 send_stale 且 errcode=-2",
 t.check("-2：60 秒内第二轮不再试", bridge.flush_outbox(session, state) is True and calls["n"] == before + 1)
 bridge._SEND_STALE_UNTIL = 0.0  # 恢复，供下一测
 
-# --- 7. 传输异常：留 pending、可重试 ---
+# --- 7. 传输异常：留 pending、暂停自动重试，人工确认后续发 ---
 mode["send"] = "error"
 write_pending("005.txt", "网络断了的消息")
 bridge.flush_outbox(session, state)
-t.check("异常：文件留 pending", os.path.exists(os.path.join(bridge.OUT_PENDING, "005.txt")))
-t.check("异常：审计记 send_error", any(e["event"] == "send_error" for e in audit_events()))
+t.check("异常：文件留 pending", all(os.path.exists(os.path.join(bridge.OUT_PENDING, n))
+                                    for n in ("004.txt", "005.txt", "006.txt")))
+t.check("异常：005 标记 uncertain",
+        os.path.exists(os.path.join(bridge.OUT_PENDING, "005.txt.uncertain")))
+t.check("异常：审计记 send_uncertain",
+        any(e["event"] == "send_uncertain" for e in audit_events()))
 mode["send"] = "ok"
+before = calls["n"]
 bridge.flush_outbox(session, state)
-t.check("异常恢复后：能发出", os.path.exists(os.path.join(bridge.OUT_SENT, "005.txt"))
-        and os.path.exists(os.path.join(bridge.OUT_SENT, "004.txt"))
-        and os.path.exists(os.path.join(bridge.OUT_SENT, "006.txt")))
+t.check("异常恢复后：不会自动重发", calls["n"] == before
+        and os.path.exists(os.path.join(bridge.OUT_PENDING, "005.txt")))
+
+
+class ResendFile:
+    def __init__(self, file):
+        self.file = file
+
+
+for name in ("004.txt", "005.txt", "006.txt"):
+    t.check(f"人工确认：{name} 可解除 uncertain",
+            bridge.cmd_resend(ResendFile(name)) == 0)
+bridge.flush_outbox(session, state)
+t.check("人工确认后：三条消息均发出",
+        all(os.path.exists(os.path.join(bridge.OUT_SENT, n))
+            for n in ("004.txt", "005.txt", "006.txt")))
 
 # --- 8. cmd_send 守卫 ---
 class Args:

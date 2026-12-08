@@ -3,10 +3,11 @@
 
 Covers: backup naming + content, prune keeps the newest N and never touches
 non-matching files, same-minute collision gets a seconds suffix, serve
-startup refreshes started_at (the stale-status bug), BOT_AGENT bump, and the
-`bridge.py backup` CLI.
+startup refreshes started_at (the stale-status bug), BOT_AGENT bump,
+`bridge.py backup` CLI, and the rollback script's backup-name guard.
 """
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -124,8 +125,26 @@ try:
 except Exception:
     out = {}
 t.check("CLI：backup 退出 0", r.returncode == 0, f"rc={r.returncode} out={r.stdout[:200]}")
-t.check("CLI：输出 ok 且有备份名",
-        out.get("ok") is True and out.get("backup", "").startswith("bridge.py.bak."),
+t.check("CLI：输出 ok 且有备份名", out.get("ok") is True and out.get("backup", "").startswith("bridge.py.bak."),
         f"out={out}")
+
+# --- 7. 回滚脚本的备份名守卫（只认时间戳命名） ---
+# rollback_bridge.py 是部署工具，不在发布包里；仓库里没有它时跳过这 4 项，不计分。
+_rb_candidates = [
+    os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "..", "rollback_bridge.py")),
+    os.path.expanduser("~/workspace/wechat-bridge/rollback_bridge.py"),
+]
+_rb_path = next((p for p in _rb_candidates if os.path.exists(p)), None)
+if _rb_path:
+    spec = importlib.util.spec_from_file_location("rollback_bridge", _rb_path)
+    rb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rb)
+    t.check("回滚：认 YYYYMMDD_HHMM", bool(rb.BACKUP_RE.match("bridge.py.bak.20261207_1743")))
+    t.check("回滚：认带秒的", bool(rb.BACKUP_RE.match("bridge.py.bak.20261207_174359")))
+    t.check("回滚：拒旧式日期名", not rb.BACKUP_RE.match("bridge.py.bak.20261207"))
+    t.check("回滚：拒随意名字", not rb.BACKUP_RE.match("bridge.py.bak.evil; rm -rf /"))
+else:
+    print("SKIP 回滚脚本检查：rollback_bridge.py 不在包内（部署工具，未发布）")
 
 sys.exit(t.summary())

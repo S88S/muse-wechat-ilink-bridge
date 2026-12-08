@@ -10,7 +10,14 @@ import shutil
 import sys
 import tempfile
 
-BRIDGE_SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bridge.py")
+BRIDGE_SRC = next(
+    (p for p in (
+        os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                      "..", "bridge.py")),
+        os.path.expanduser("~/workspace/wechat-bridge/bridge.py"),
+    ) if os.path.exists(p)),
+    os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "..", "bridge.py")))
 
 
 def fresh_bridge():
